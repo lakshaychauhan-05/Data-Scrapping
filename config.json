@@ -1,0 +1,10 @@
+{
+  "csv_file": "db_numerical_categorical_40_rows.csv",
+  "instruction_text": "Remove rows where dem.pn equals 0. Put dem.pn as the first column and dem.hhid as the third column.",
+  "output_file": "",
+  "column_positions": {
+    "dem.pn": 1,
+    "dem.hhid": 3
+  }
+}
+

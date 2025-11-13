@@ -1,0 +1,295 @@
+import React, { useState } from 'react';
+import './App.css';
+import axios from 'axios';
+
+function App() {
+  const [file, setFile] = useState(null);
+  const [instructionText, setInstructionText] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [dragActive, setDragActive] = useState(false);
+
+  const handleDrag = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.type === "dragenter" || e.type === "dragover") {
+      setDragActive(true);
+    } else if (e.type === "dragleave") {
+      setDragActive(false);
+    }
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragActive(false);
+    
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      setFile(e.dataTransfer.files[0]);
+      setError(null);
+    }
+  };
+
+  const handleFileChange = (e) => {
+    if (e.target.files && e.target.files[0]) {
+      setFile(e.target.files[0]);
+      setError(null);
+    }
+  };
+
+  const handleDownload = async (filename) => {
+    try {
+      const response = await axios.get(`/api/download/${filename}`, {
+        responseType: 'blob',
+      });
+      
+      const url = window.URL.createObjectURL(new Blob([response.data]));
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', filename);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      setError('Failed to download file');
+    }
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    
+    if (!file) {
+      setError('Please select a file');
+      return;
+    }
+    
+    if (!instructionText.trim()) {
+      setError('Please describe the cleaning instructions in natural language.');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setResult(null);
+
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('instructions', instructionText);
+
+    try {
+      const response = await axios.post('/api/upload', formData, {
+        headers: {
+          'Content-Type': 'multipart/form-data',
+        },
+      });
+
+      setResult({
+        success: true,
+        message: response.data.message,
+        output: response.data.output,
+        outputFile: response.data.output_file,
+        rowsInfo: response.data.rows_info,
+        agentPlan: response.data.agent_plan,
+        agentWarnings: response.data.agent_warnings,
+        agentSummary: response.data.agent_summary,
+      });
+    } catch (err) {
+      setError(err.response?.data?.detail || err.message || 'An error occurred');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="app">
+      <div className="container">
+        <header className="header">
+          <h1>📊 Excel Cleaning Tool</h1>
+          <p>Upload your CSV/Excel file and filter rows with ease</p>
+        </header>
+
+        <form onSubmit={handleSubmit} className="form">
+          <div className="upload-section">
+            <div
+              className={`upload-area ${dragActive ? 'drag-active' : ''} ${file ? 'has-file' : ''}`}
+              onDragEnter={handleDrag}
+              onDragLeave={handleDrag}
+              onDragOver={handleDrag}
+              onDrop={handleDrop}
+            >
+              <input
+                type="file"
+                id="file-input"
+                accept=".csv,.xlsx"
+                onChange={handleFileChange}
+                className="file-input"
+              />
+              <label htmlFor="file-input" className="upload-label">
+                {file ? (
+                  <>
+                    <span className="file-icon">📄</span>
+                    <span className="file-name">{file.name}</span>
+                    <span className="file-size">
+                      ({(file.size / 1024).toFixed(2)} KB)
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="upload-icon">📤</span>
+                    <span className="upload-text">
+                      Drag & drop your file here or click to browse
+                    </span>
+                    <span className="upload-hint">Supports CSV and Excel files</span>
+                  </>
+                )}
+              </label>
+            </div>
+          </div>
+
+          <div className="form-group">
+            <label htmlFor="instruction-text" className="label">
+              Cleaning Instructions *
+            </label>
+            <input
+              type="text"
+              id="instruction-text"
+              value={instructionText}
+              onChange={(e) => setInstructionText(e.target.value)}
+              placeholder="Describe how you want to clean the file (e.g., remove rows where balance < 100, keep columns name/email)"
+              className="input"
+              required
+            />
+            <small className="hint">
+              Use natural language. The AI agent will interpret your request into filters, column ordering, and renames.
+            </small>
+          </div>
+
+          <button
+            type="submit"
+            className={`submit-button ${loading ? 'loading' : ''}`}
+            disabled={loading}
+          >
+            {loading ? (
+              <>
+                <span className="spinner"></span>
+                Processing...
+              </>
+            ) : (
+              <>
+                <span>🔍</span>
+                Filter & Clean File
+              </>
+            )}
+          </button>
+        </form>
+
+        {error && (
+          <div className="alert alert-error">
+            <span className="alert-icon">⚠️</span>
+            <span>{error}</span>
+          </div>
+        )}
+
+        {result && result.success && (
+          <div className="alert alert-success">
+            <span className="alert-icon">✅</span>
+            <div className="result-content">
+              <p><strong>{result.message}</strong></p>
+              {result.agentSummary && (
+                <p className="agent-summary">🧠 Agent summary: {result.agentSummary}</p>
+              )}
+              {result.agentPlan && (
+                <div className="agent-plan">
+                  <h3>Agent Plan</h3>
+                  {result.agentPlan.filters && result.agentPlan.filters.length > 0 && (
+                    <div className="plan-section">
+                      <p><strong>Filters:</strong></p>
+                      <ul>
+                        {result.agentPlan.filters.map((filter, idx) => (
+                          <li key={idx}>
+                            {filter.action || 'remove'} rows where <code>{filter.column} {filter.operator} {String(filter.value)}</code>
+                            {filter.description ? ` – ${filter.description}` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {result.agentPlan.column_positions && Object.keys(result.agentPlan.column_positions).length > 0 && (
+                    <div className="plan-section">
+                      <p><strong>Column order:</strong></p>
+                      <ul>
+                        {Object.entries(result.agentPlan.column_positions)
+                          .sort(([, posA], [, posB]) => posA - posB)
+                          .map(([col, pos]) => (
+                            <li key={col}>{col} → position {pos}</li>
+                          ))}
+                      </ul>
+                    </div>
+                  )}
+                  {result.agentPlan.column_mapping && Object.keys(result.agentPlan.column_mapping).length > 0 && (
+                    <div className="plan-section">
+                      <p><strong>Renamed columns:</strong></p>
+                      <ul>
+                        {Object.entries(result.agentPlan.column_mapping).map(([source, target]) => (
+                          <li key={source}>{source} → {target}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {result.agentPlan.notes && result.agentPlan.notes.length > 0 && (
+                    <div className="plan-section">
+                      <p><strong>Agent notes:</strong></p>
+                      <ul>
+                        {result.agentPlan.notes.map((note, idx) => (
+                          <li key={idx}>{note}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+              {result.agentWarnings && result.agentWarnings.length > 0 && (
+                <div className="agent-warnings">
+                  <p><strong>Agent warnings:</strong></p>
+                  <ul>
+                    {result.agentWarnings.map((warning, idx) => (
+                      <li key={idx}>⚠️ {warning}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {result.rowsInfo && (
+                <div className="rows-info">
+                  {result.rowsInfo.rows_removed !== null && (
+                    <p>Rows removed: <strong>{result.rowsInfo.rows_removed}</strong></p>
+                  )}
+                  {result.rowsInfo.rows_remaining !== null && (
+                    <p>Rows remaining: <strong>{result.rowsInfo.rows_remaining}</strong></p>
+                  )}
+                </div>
+              )}
+              {result.outputFile && (
+                <button
+                  onClick={() => handleDownload(result.outputFile)}
+                  className="download-button"
+                >
+                  📥 Download Filtered File
+                </button>
+              )}
+              {result.output && (
+                <details className="output-details">
+                  <summary>Processing Output</summary>
+                  <pre className="output-text">{result.output}</pre>
+                </details>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default App;
+
