@@ -9,6 +9,8 @@ function App() {
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [dragActive, setDragActive] = useState(false);
+  const [llmType, setLlmType] = useState('openai');
+  const [llmApiKey, setLlmApiKey] = useState('');
 
   const handleDrag = (e) => {
     e.preventDefault();
@@ -56,6 +58,36 @@ function App() {
     }
   };
 
+  const validateApiKey = (key, type) => {
+    const trimmedKey = key.trim();
+    if (!trimmedKey) {
+      return { valid: false, message: `Please provide an API key for ${type.toUpperCase()}.` };
+    }
+    
+    if (type === 'openai') {
+      // OpenAI keys typically start with "sk-" and are at least 20 characters
+      // Can be "sk-" (legacy) or "sk-proj-" (newer project keys)
+      if (!trimmedKey.startsWith('sk-')) {
+        return { valid: false, message: 'Invalid OpenAI API key format. OpenAI keys should start with "sk-".' };
+      }
+      if (trimmedKey.length < 20) {
+        return { valid: false, message: 'Invalid OpenAI API key format. The key appears to be too short.' };
+      }
+    } else if (type === 'gemini') {
+      // Gemini keys are alphanumeric, typically 39 characters, but can vary
+      // They don't have a specific prefix, but should be reasonable length
+      if (trimmedKey.length < 20) {
+        return { valid: false, message: 'Invalid Gemini API key format. The key appears to be too short.' };
+      }
+      // Basic check: should be alphanumeric (may contain some special chars)
+      if (!/^[A-Za-z0-9_-]+$/.test(trimmedKey)) {
+        return { valid: false, message: 'Invalid Gemini API key format. The key contains invalid characters.' };
+      }
+    }
+    
+    return { valid: true };
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     
@@ -73,15 +105,26 @@ function App() {
     setError(null);
     setResult(null);
 
+    // Validate API key format
+    const keyValidation = validateApiKey(llmApiKey, llmType);
+    if (!keyValidation.valid) {
+      setError(keyValidation.message);
+      setLoading(false);
+      return;
+    }
+
     const formData = new FormData();
     formData.append('file', file);
     formData.append('instructions', instructionText);
+    formData.append('llm_type', llmType);
+    formData.append('llm_api_key', llmApiKey);
 
     try {
       const response = await axios.post('/api/upload', formData, {
         headers: {
           'Content-Type': 'multipart/form-data',
         },
+        timeout: 360000, // 6 minutes timeout (360 seconds) - increased for reliability
       });
 
       setResult({
@@ -95,7 +138,15 @@ function App() {
         agentSummary: response.data.agent_summary,
       });
     } catch (err) {
-      setError(err.response?.data?.detail || err.message || 'An error occurred');
+      if (err.code === 'ECONNABORTED' || err.message?.includes('timeout')) {
+        const llmName = llmType === 'gemini' ? 'Gemini' : 'OpenAI';
+        const alternative = llmType === 'gemini' ? 'OpenAI' : 'Gemini';
+        setError(`${llmName} API request timed out. The API may be slow or unresponsive. Please try again or use ${alternative} instead.`);
+      } else {
+        // Use the error message from backend if available, otherwise use generic message
+        const errorDetail = err.response?.data?.detail || err.message || 'An error occurred';
+        setError(errorDetail);
+      }
     } finally {
       setLoading(false);
     }
@@ -145,6 +196,54 @@ function App() {
                 )}
               </label>
             </div>
+          </div>
+
+          <div className="form-group">
+            <label className="label">
+              LLM Provider *
+            </label>
+            <div className="radio-group">
+              <label className="radio-label">
+                <input
+                  type="radio"
+                  name="llm-type"
+                  value="openai"
+                  checked={llmType === 'openai'}
+                  onChange={(e) => setLlmType(e.target.value)}
+                  className="radio-input"
+                />
+                <span>OpenAI API Key</span>
+              </label>
+              <label className="radio-label">
+                <input
+                  type="radio"
+                  name="llm-type"
+                  value="gemini"
+                  checked={llmType === 'gemini'}
+                  onChange={(e) => setLlmType(e.target.value)}
+                  className="radio-input"
+                />
+                <span>Google Gemini API Key</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="form-group">
+            <label htmlFor="llm-api-key" className="label">
+              API Key *
+            </label>
+            <input
+              type="password"
+              id="llm-api-key"
+              value={llmApiKey}
+              onChange={(e) => setLlmApiKey(e.target.value)}
+              placeholder={llmType === 'openai' ? 'Enter your OpenAI API key' : 'Enter your Gemini API key'}
+              className="input"
+              required
+            />
+            <small className="hint">
+              Your API key is sent securely to the backend and used only for processing your request.
+            </small>
           </div>
 
           <div className="form-group">

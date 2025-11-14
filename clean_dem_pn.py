@@ -7,6 +7,8 @@ import pandas as pd
 from typing import TypedDict, Any, Dict, List, Optional, Literal
 from langgraph.graph import StateGraph, START, END
 from openai import OpenAI
+import google.generativeai as genai
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
 # Force unbuffered output
 try:
@@ -46,6 +48,145 @@ class FilterState(TypedDict):
     agent_plan: AgentPlan
     agent_errors: List[str]
     filter_logic: Literal["all", "any"]
+    llm_type: Literal["openai", "gemini"]
+    llm_api_key: str
+
+def call_llm_openai(client: OpenAI, system_prompt: str, user_prompt: str, model: str = "gpt-4o-mini", temperature: float = 0.2, max_tokens: int = 500) -> str:
+    """Call OpenAI API and return the response content with timeout handling"""
+    try:
+        print(f"Calling OpenAI API with model: {model}", flush=True)
+        
+        # Use ThreadPoolExecutor for timeout handling
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(
+            lambda: client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        )
+        
+        try:
+            response = future.result(timeout=60.0)  # 60 second timeout for OpenAI
+            content = response.choices[0].message.content or ""
+            print(f"OpenAI API call completed successfully, response length: {len(content)}", flush=True)
+            return content
+        except FutureTimeoutError:
+            raise RuntimeError("OpenAI API call timed out after 60 seconds")
+        finally:
+            executor.shutdown(wait=True)
+            
+    except Exception as e:
+        error_str = str(e)
+        print(f"OpenAI API call failed: {error_str}", flush=True)
+        
+        # Check for authentication errors
+        if "authentication" in error_str.lower() or "api key" in error_str.lower() or "invalid" in error_str.lower():
+            raise RuntimeError(f"OpenAI API authentication failed: {error_str}. Please check your API key.")
+        
+        # Re-raise timeout errors
+        if "timeout" in error_str.lower() or "timed out" in error_str.lower():
+            raise RuntimeError(f"OpenAI API call timed out: {error_str}")
+        
+        # Re-raise other errors
+        raise RuntimeError(f"OpenAI API call failed: {error_str}") from e
+
+def _call_gemini_internal(api_key: str, model_name: str, full_prompt: str, generation_config: dict) -> str:
+    """Internal function to call Gemini API (used with timeout wrapper)"""
+    genai.configure(api_key=api_key)
+    model_instance = genai.GenerativeModel(model_name)
+    
+    response = model_instance.generate_content(
+        full_prompt,
+        generation_config=generation_config
+    )
+    
+    # Check if response has text
+    if hasattr(response, 'text') and response.text:
+        return response.text
+    elif hasattr(response, 'candidates') and response.candidates:
+        # Try to get text from candidates
+        candidate = response.candidates[0]
+        if hasattr(candidate, 'content') and hasattr(candidate.content, 'parts'):
+            text_parts = [part.text for part in candidate.content.parts if hasattr(part, 'text')]
+            if text_parts:
+                return ''.join(text_parts)
+    
+    # If we got here, response structure is unexpected
+    raise ValueError(f"Unexpected response structure from {model_name}")
+
+def call_llm_gemini(api_key: str, system_prompt: str, user_prompt: str, model: str = "gemini-1.5-flash", temperature: float = 0.2, max_tokens: int = 500) -> str:
+    """Call Google Gemini API and return the response content with timeout handling"""
+    try:
+        # Combine system and user prompts for Gemini
+        full_prompt = f"{system_prompt}\n\n{user_prompt}"
+        
+        # Use dictionary for generation_config (more compatible)
+        generation_config = {
+            "temperature": temperature,
+            "max_output_tokens": max_tokens,
+        }
+        
+        # Try the specified model, fallback to alternatives if it fails
+        # Use gemini-1.5-flash first as it's the fastest
+        model_alternatives = [model, "gemini-1.5-flash", "gemini-1.5-pro", "gemini-pro"]
+        # Remove duplicates while preserving order
+        seen = set()
+        model_alternatives = [m for m in model_alternatives if not (m in seen or seen.add(m))]
+        
+        last_error = None
+        timeout_seconds = 90  # 90 second timeout per model attempt
+        
+        for model_name in model_alternatives:
+            try:
+                print(f"Attempting to use Gemini model: {model_name} (timeout: {timeout_seconds}s)", flush=True)
+                
+                # Use ThreadPoolExecutor for timeout handling
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(_call_gemini_internal, api_key, model_name, full_prompt, generation_config)
+                    try:
+                        result = future.result(timeout=timeout_seconds)
+                        print(f"Successfully got response from {model_name}", flush=True)
+                        return result
+                    except FutureTimeoutError:
+                        timeout_msg = f"Gemini API call timed out after {timeout_seconds} seconds with model {model_name}"
+                        print(f"Timeout after {timeout_seconds}s with model {model_name}, trying next model...", flush=True)
+                        last_error = RuntimeError(timeout_msg)
+                        continue
+                
+            except Exception as e:
+                last_error = e
+                error_str = str(e)
+                print(f"Error with model {model_name}: {error_str}", flush=True)
+                
+                # If it's an API key error, don't try other models
+                if "API_KEY" in error_str.upper() or "authentication" in error_str.lower() or "invalid" in error_str.lower() and "key" in error_str.lower():
+                    raise RuntimeError(f"Gemini API authentication failed: {error_str}. Please check your API key.")
+                
+                if model_name == model_alternatives[-1]:
+                    # Last model failed, raise the error
+                    raise
+                # Try next model
+                continue
+        
+        # If all models failed
+        if last_error:
+            raise last_error
+        raise Exception("All Gemini models failed without specific error")
+        
+    except RuntimeError:
+        # Re-raise RuntimeErrors (like auth errors) as-is
+        raise
+    except Exception as e:
+        error_msg = f"Gemini API call failed: {str(e)}"
+        print(error_msg, flush=True)
+        import traceback
+        traceback.print_exc()
+        raise RuntimeError(error_msg) from e
 
 def loader(state: FilterState) -> FilterState:
     """Read CSV file into DataFrame"""
@@ -58,15 +199,30 @@ def instruction_agent(state: FilterState) -> FilterState:
     """Use LLM to convert natural language instructions into a structured agent plan."""
     print("Calling LLM agent to interpret instructions...", flush=True)
 
-    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    llm_type = state.get("llm_type", "openai")
+    api_key = state.get("llm_api_key", "").strip()
+    
     if not api_key:
-        error = "OPENAI_API_KEY environment variable not set. The agent requires an LLM to operate."
+        # Fallback to environment variable for backward compatibility
+        if llm_type == "openai":
+            api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+        elif llm_type == "gemini":
+            api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    
+    if not api_key:
+        error = f"{llm_type.upper()}_API_KEY not provided. The agent requires an LLM to operate."
         print(f"Error: {error}", flush=True)
         state["agent_errors"].append(error)
         raise RuntimeError(error)
 
-    client = OpenAI(api_key=api_key)
-    state["client"] = client
+    # Initialize client based on LLM type
+    client = None
+    if llm_type == "openai":
+        client = OpenAI(api_key=api_key)
+        state["client"] = client
+    elif llm_type == "gemini":
+        genai.configure(api_key=api_key)
+        state["client"] = None  # Gemini doesn't use a persistent client object
 
     instruction_text = state["instruction_text"]
     system_prompt = (
@@ -100,17 +256,31 @@ def instruction_agent(state: FilterState) -> FilterState:
     )
 
     try:
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.2,
-            max_tokens=500,
-        )
-        content = response.choices[0].message.content
+        if llm_type == "openai":
+            print(f"Calling OpenAI API...", flush=True)
+            content = call_llm_openai(client, system_prompt, user_prompt, model="gpt-4o-mini", temperature=0.2, max_tokens=500)
+        elif llm_type == "gemini":
+            print(f"Calling Gemini API...", flush=True)
+            content = call_llm_gemini(api_key, system_prompt, user_prompt, model="gemini-1.5-flash", temperature=0.2, max_tokens=500)
+        else:
+            raise ValueError(f"Unsupported LLM type: {llm_type}")
+        
+        # Clean up content - remove markdown code fences if present
+        content = content.strip()
+        if content.startswith("```json"):
+            content = content[7:]
+        elif content.startswith("```"):
+            content = content[3:]
+        if content.endswith("```"):
+            content = content[:-3]
+        content = content.strip()
+        
         plan: AgentPlan = json.loads(content or "{}")
+    except json.JSONDecodeError as exc:
+        error = f"LLM agent returned invalid JSON: {exc}. Response: {content[:200]}"
+        print(error, flush=True)
+        state["agent_errors"].append(error)
+        raise
     except Exception as exc:
         error = f"LLM agent failed to parse instructions: {exc}"
         print(error, flush=True)
@@ -408,18 +578,27 @@ def saver(state: FilterState) -> FilterState:
     return state
 
 def llm_summary(state: FilterState) -> FilterState:
-    """Call OpenAI to create a 2-line summary."""
+    """Call LLM to create a 2-line summary."""
     print("\nGenerating LLM summary...", flush=True)
-    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    
+    llm_type = state.get("llm_type", "openai")
+    api_key = state.get("llm_api_key", "").strip()
+    
+    if not api_key:
+        # Fallback to environment variable for backward compatibility
+        if llm_type == "openai":
+            api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+        elif llm_type == "gemini":
+            api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    
     if not api_key:
         state["summary"] = (
-            "Summary unavailable: OPENAI_API_KEY environment variable not set. "
-            "Please set it before running the script."
+            f"Summary unavailable: {llm_type.upper()}_API_KEY not provided. "
+            "Please provide the API key before running the script."
         )
-        print("Warning: OPENAI_API_KEY not set. LLM summary will be skipped.", flush=True)
+        print(f"Warning: {llm_type.upper()}_API_KEY not set. LLM summary will be skipped.", flush=True)
         return state
 
-    client = state.get("client") or OpenAI(api_key=api_key)
     rows_removed = state["rows_removed"]
     rows_remaining = len(state["filtered_df"])
 
@@ -432,7 +611,8 @@ def llm_summary(state: FilterState) -> FilterState:
         for filter_item in filters
     ) or "No filters applied"
 
-    prompt = (
+    system_prompt = "You are a data analysis assistant. Provide concise 2-line summaries."
+    user_prompt = (
         f"Create a concise 2-line summary of this data cleaning operation. "
         f"Instruction text: {instruction_text}. "
         f"Filters applied: {filter_descriptions}. "
@@ -440,15 +620,15 @@ def llm_summary(state: FilterState) -> FilterState:
     )
 
     try:
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": "You are a data analysis assistant. Provide concise 2-line summaries."},
-                {"role": "user", "content": prompt}
-            ],
-            max_tokens=100
-        )
-        state["summary"] = response.choices[0].message.content
+        if llm_type == "openai":
+            client = state.get("client") or OpenAI(api_key=api_key)
+            content = call_llm_openai(client, system_prompt, user_prompt, model="gpt-4o-mini", temperature=0.2, max_tokens=100)
+        elif llm_type == "gemini":
+            content = call_llm_gemini(api_key, system_prompt, user_prompt, model="gemini-1.5-flash", temperature=0.2, max_tokens=100)
+        else:
+            raise ValueError(f"Unsupported LLM type: {llm_type}")
+        
+        state["summary"] = content
         print(f"\nLLM Summary:\n{state['summary']}\n", flush=True)
     except Exception as e:
         state["summary"] = f"Summary generation failed: {str(e)}"
@@ -489,6 +669,8 @@ def run_agent(
     output_path: Optional[str] = None,
     column_mapping: Optional[Dict[str, str]] = None,
     column_positions: Optional[Dict[str, int]] = None,
+    llm_type: Literal["openai", "gemini"] = "openai",
+    llm_api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute the LangGraph agent and return the resulting state with captured logs."""
     if not os.path.exists(csv_path):
@@ -496,6 +678,13 @@ def run_agent(
 
     column_mapping = column_mapping or {}
     column_positions = column_positions or {}
+    
+    # If API key not provided, try to get from environment for backward compatibility
+    if not llm_api_key:
+        if llm_type == "openai":
+            llm_api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+        elif llm_type == "gemini":
+            llm_api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
 
     initial_state: FilterState = {
         "csv_path": csv_path,
@@ -511,6 +700,8 @@ def run_agent(
         "agent_plan": AgentPlan(filters=[], filter_logic="all", column_positions={}, column_mapping={}, notes=[]),
         "agent_errors": [],
         "filter_logic": "all",
+        "llm_type": llm_type,
+        "llm_api_key": llm_api_key or "",
     }
 
     app = create_workflow()

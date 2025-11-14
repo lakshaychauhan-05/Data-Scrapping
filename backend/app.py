@@ -4,7 +4,10 @@ from fastapi.responses import FileResponse
 import os
 import sys
 import shutil
+import re
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+import asyncio
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -38,7 +41,9 @@ def read_root():
 @app.post("/api/upload")
 async def upload_file(
     file: UploadFile = File(...),
-    instructions: str = Form(...)
+    instructions: str = Form(...),
+    llm_type: str = Form("openai"),
+    llm_api_key: str = Form("")
 ):
     """
     Upload a CSV/Excel file and process it with the cleaning script
@@ -50,6 +55,48 @@ async def upload_file(
                 status_code=400,
                 detail="Invalid file type. Please upload CSV or Excel files."
             )
+        
+        # Validate LLM type
+        if llm_type not in ["openai", "gemini"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid LLM type. Must be 'openai' or 'gemini'."
+            )
+        
+        # Validate API key
+        llm_api_key = llm_api_key.strip()
+        if not llm_api_key:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Please provide an API key for {llm_type.upper()}."
+            )
+        
+        # Validate API key format matches LLM type
+        if llm_type == "openai":
+            # OpenAI keys typically start with "sk-" and are at least 20 characters
+            if not llm_api_key.startswith("sk-"):
+                raise HTTPException(
+                    status_code=400,
+                    detail='Invalid OpenAI API key format. OpenAI keys should start with "sk-". Please check that you selected the correct LLM provider.'
+                )
+            if len(llm_api_key) < 20:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid OpenAI API key format. The key appears to be too short. Please check that you entered the correct API key."
+                )
+        elif llm_type == "gemini":
+            # Gemini keys are alphanumeric, typically 39 characters, but can vary
+            if len(llm_api_key) < 20:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid Gemini API key format. The key appears to be too short. Please check that you entered the correct API key."
+                )
+            # Basic check: should be alphanumeric (may contain some special chars)
+            if not re.match(r'^[A-Za-z0-9_-]+$', llm_api_key):
+                raise HTTPException(
+                    status_code=400,
+                    detail='Invalid Gemini API key format. The key contains invalid characters. Please check that you selected the correct LLM provider.'
+                )
         
         # Save uploaded file
         file_path = UPLOAD_DIR / file.filename
@@ -72,17 +119,80 @@ async def upload_file(
 
         output_candidate = csv_path.parent / f"{csv_path.stem}_filtered.xlsx"
         try:
-            agent_state = run_agent(
-                csv_path=str(csv_path),
-                instruction_text=instructions.strip(),
-                output_path=str(output_candidate),
-            )
+            # Run agent with timeout (5 minutes = 300 seconds for better reliability)
+            # Use asyncio to run the synchronous function with timeout
+            loop = asyncio.get_event_loop()
+            executor = ThreadPoolExecutor(max_workers=1)
+            
+            # Set timeout based on LLM type (Gemini might need more time)
+            timeout_seconds = 300.0 if llm_type == "gemini" else 180.0  # 5 min for Gemini, 3 min for OpenAI
+            
+            print(f"Starting processing with {llm_type.upper()} (timeout: {timeout_seconds}s)", flush=True)
+            
+            try:
+                agent_state = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        executor,
+                        lambda: run_agent(
+                            str(csv_path),
+                            instructions.strip(),
+                            str(output_candidate),
+                            None,  # column_mapping
+                            None,  # column_positions
+                            llm_type,  # type: ignore
+                            llm_api_key,
+                        )
+                    ),
+                    timeout=timeout_seconds
+                )
+                print(f"Processing completed successfully with {llm_type.upper()}", flush=True)
+            except asyncio.TimeoutError:
+                executor.shutdown(wait=False)
+                llm_name = "Gemini" if llm_type == "gemini" else "OpenAI"
+                alternative = "OpenAI" if llm_type == "gemini" else "Gemini"
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"{llm_name} API request timed out after {int(timeout_seconds/60)} minutes. The API may be slow or unresponsive. Please try again or use {alternative} instead."
+                )
+            except FutureTimeoutError:
+                executor.shutdown(wait=False)
+                llm_name = "Gemini" if llm_type == "gemini" else "OpenAI"
+                alternative = "OpenAI" if llm_type == "gemini" else "Gemini"
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"{llm_name} API request timed out. The API may be slow or unresponsive. Please try again or use {alternative} instead."
+                )
+            finally:
+                executor.shutdown(wait=True)
+                
+        except HTTPException:
+            raise
         except FileNotFoundError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except RuntimeError as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
+            error_msg = str(exc)
+            # Check if it's a timeout or API error
+            if "timeout" in error_msg.lower() or "timed out" in error_msg.lower():
+                llm_name = "Gemini" if llm_type == "gemini" else "OpenAI"
+                alternative = "OpenAI" if llm_type == "gemini" else "Gemini"
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"{llm_name} API request timed out: {error_msg}. Please try again or use {alternative} instead."
+                )
+            elif "authentication" in error_msg.lower() or "api key" in error_msg.lower() or ("invalid" in error_msg.lower() and "key" in error_msg.lower()):
+                raise HTTPException(status_code=401, detail=error_msg)
+            else:
+                raise HTTPException(status_code=500, detail=error_msg)
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Processing failed: {exc}")
+            error_msg = str(exc)
+            if "timeout" in error_msg.lower() or "timed out" in error_msg.lower():
+                llm_name = "Gemini" if llm_type == "gemini" else "OpenAI"
+                alternative = "OpenAI" if llm_type == "gemini" else "Gemini"
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"{llm_name} API request timed out: {error_msg}. Please try again or use {alternative} instead."
+                )
+            raise HTTPException(status_code=500, detail=f"Processing failed: {error_msg}")
 
         stdout = agent_state.get("logs", "")
         error_logs = agent_state.get("error_logs", "")
